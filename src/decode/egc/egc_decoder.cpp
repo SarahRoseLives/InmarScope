@@ -618,13 +618,20 @@ struct EgcDecoder::Impl
         m.priority = priorityName(priority);
         m.messageId = msgId;
         m.presentation = pres;
+        // 0xB1 / 0xB2 = double header part 1 / part 2 of packet packetNo.
+        // Only IA5 text is assembled by part; other presentations keep a
+        // placeholder per packet, appended as before.
+        m.packetNo = (pres == 0) ? f[pos + 6] : 0;
+        m.part = (f[pos] == 0xB1) ? 1 : (f[pos] == 0xB2) ? 2 : 0;
+        m.continuation = (f[pos + 3] & 0x80) != 0;
         if (payLen > 0 && pres == 0) m.text = ia5Text(&f[payStart], payLen);
         else if (payLen > 0) m.text = "(presentation " + std::to_string(pres) + ", " +
                                       std::to_string(payLen) + " bytes)";
         ++messageCount;
-        logWrite("[EGC] ch%d fr=%d t=%s svc=%s pri=%s mid=%d len=%d text='%s'",
+        logWrite("[EGC] ch%d fr=%d t=%s svc=%s pri=%s mid=%d pkt=%d.%d cont=%d len=%d text='%s'",
                  channelId, curFrameNo, curTime.c_str(), serviceName(mt),
-                 priorityName(priority), msgId, payLen,
+                 priorityName(priority), msgId, m.packetNo, m.part,
+                 (int)m.continuation, payLen,
                  m.text.empty() ? "(binary)" : m.text.c_str());
         if (log) log->add(m);
     }

@@ -50,17 +50,10 @@ void updateFeed(App& app)
             app.feed.feedAcars(snap[i]);
         app.lastAcarsFed = at;
     }
-    auto& elog = app.decoders.egcLog();
-    uint64_t et = elog.count();
-    if (et > app.lastEgcFed)
-    {
-        auto snap = elog.snapshot();
-        uint64_t newN = et - app.lastEgcFed;
-        if (newN > snap.size()) newN = snap.size();
-        for (size_t i = snap.size() - (size_t)newN; i < snap.size(); ++i)
-            app.feed.feedEgc(snap[i]);
-        app.lastEgcFed = et;
-    }
+    // A packet usually extends an existing message rather than adding one, so
+    // feed the messages that changed, not the newest N.
+    for (const auto& m : app.decoders.egcLog().changedSince(&app.lastEgcFed))
+        app.feed.feedEgc(m);
     auto& llog = app.decoders.lesLog();
     uint64_t lt = llog.count();
     if (lt > app.lastLesFed)
