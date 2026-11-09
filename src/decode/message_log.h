@@ -2,7 +2,9 @@
 #pragma once
 
 #include "store/message_store.h"
+#include "decode/egc/egc_assembly.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -190,6 +192,11 @@ struct EgcMessage
     int messageId = 0;
     int presentation = 0; // 0=IA5, 6=ITA2, 7=8-bit
     std::string text;     // decoded message text
+    // From the packet header. packetNo 0 means unknown (an old archive);
+    // such packets are appended as before.
+    int packetNo = 0;          // packet sequence number, from 1
+    int part = 0;              // 1 = 0xB1 (double header part 1), 2 = 0xB2
+    bool continuation = false; // clear on the last part of the message
 };
 
 class EgcLog
@@ -197,38 +204,108 @@ class EgcLog
 public:
     void setStore(MessageStore* s) { store_ = s; }
 
-    void add(const EgcMessage& m)
+    // One packet part. Parts of the same message (same channel, message ID,
+    // service and priority, last heard within kSameMessageSec) are joined by
+    // EgcAssembly: in order, with nothing added between them, a repeat of a
+    // part already held ignored, and a missing part shown as
+    // EgcAssembly::kGapMarker. A part already held with different text belongs
+    // to another message with the same ID, which starts a new entry.
+    void add(const EgcMessage& m) { add(m, (double)std::time(nullptr)); }
+
+    void add(const EgcMessage& m, double nowSec)
     {
         std::lock_guard<std::mutex> lk(mtx_);
-        // Concatenate with an existing segment that shares the same message ID.
-        for (auto it = msgs_.rbegin(); it != msgs_.rend(); ++it)
+        for (size_t i = msgs_.size(); i-- > 0;)
         {
-            if (it->channelId == m.channelId && it->messageId == m.messageId)
+            auto& e = msgs_[i];
+            auto& st = state_[i];
+            if (e.channelId != m.channelId || e.messageId != m.messageId)
+                continue;
+            const bool numbered = m.packetNo > 0 && m.part > 0 && !st.legacy;
+            if (nowSec - st.lastSeen > kSameMessageSec)
+                break; // an old message with a reused ID: start a new one
+            // Same ID but another message: look further back, else start a
+            // new entry. Never drop the text.
+            if (e.service != m.service || e.priority != m.priority)
+                continue;
+            if (numbered && st.assembly.conflicts(m.packetNo, m.part, m.text))
+                continue;
+            st.lastSeen = nowSec;
+            ++count_;
+            bool changed;
+            if (numbered)
             {
-                if (!m.text.empty())
-                {
-                    if (!it->text.empty())
-                        it->text += "\n";
-                    it->text += m.text;
-                }
-                it->frameNumber = m.frameNumber;
-                it->timeUtc = m.timeUtc;
-                ++count_;
-                return;
+                changed = st.assembly.add(m.packetNo, m.part, m.continuation, m.text);
+                if (changed)
+                    e.text = st.assembly.text();
             }
+            else
+            {
+                // No packet number: append as before.
+                changed = !m.text.empty();
+                if (changed)
+                {
+                    if (!e.text.empty())
+                        e.text += "\n";
+                    e.text += m.text;
+                }
+            }
+            if (changed)
+            {
+                e.frameNumber = m.frameNumber;
+                e.timeUtc = m.timeUtc;
+                st.seq = ++seq_;
+            }
+            return;
         }
         // New message — persist to store first.
         if (store_)
         {
-            double now = (double)std::time(nullptr);
-            store_->storeEgc(now, m.channelId, m.freqMHz, m.text,
+            store_->storeEgc(nowSec, m.channelId, m.freqMHz, m.text,
                             m.timeUtc, m.priority, m.messageId,
                             m.service, m.presentation);
         }
-        msgs_.push_back(m);
+        State st;
+        st.lastSeen = nowSec;
+        st.seq = ++seq_;
+        EgcMessage first = m;
+        if (m.packetNo > 0 && m.part > 0)
+        {
+            st.assembly.add(m.packetNo, m.part, m.continuation, m.text);
+            first.text = st.assembly.text();
+        }
+        else
+        {
+            st.legacy = true;
+        }
+        msgs_.push_back(std::move(first));
+        state_.push_back(std::move(st));
         if (msgs_.size() > kMax)
-            msgs_.erase(msgs_.begin(), msgs_.begin() + (msgs_.size() - kMax));
+        {
+            const size_t drop = msgs_.size() - kMax;
+            msgs_.erase(msgs_.begin(), msgs_.begin() + drop);
+            state_.erase(state_.begin(), state_.begin() + drop);
+        }
         ++count_;
+    }
+
+    // Messages added or changed since *cursor (in the order they changed),
+    // then moves the cursor on. For output feeds: each message goes out once
+    // per change, rather than "the newest N" whichever message changed.
+    std::vector<EgcMessage> changedSince(uint64_t* cursor)
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        std::vector<std::pair<uint64_t, size_t>> hits;
+        for (size_t i = 0; i < state_.size(); ++i)
+            if (state_[i].seq > *cursor)
+                hits.emplace_back(state_[i].seq, i);
+        std::sort(hits.begin(), hits.end());
+        std::vector<EgcMessage> out;
+        out.reserve(hits.size());
+        for (auto& h : hits)
+            out.push_back(msgs_[h.second]);
+        *cursor = seq_;
+        return out;
     }
     std::vector<EgcMessage> snapshot()
     {
@@ -248,6 +325,7 @@ public:
     {
         std::lock_guard<std::mutex> lk(mtx_);
         msgs_.clear();
+        state_.clear();
         archive_.clear();
         viewArchive_ = false;
     }
@@ -268,11 +346,25 @@ public:
 
 private:
     static constexpr size_t kMax = 2000;
+    // A packet joins an earlier message with the same channel and ID only if
+    // that message was last heard this recently, so a repeat broadcast can
+    // fill its gaps but a reused ID later on starts a new message.
+    static constexpr double kSameMessageSec = 3600.0;
+    // Assembly state, kept in step with msgs_ so snapshot() copies only text.
+    struct State
+    {
+        EgcAssembly assembly;
+        bool legacy = false;  // first packet had no packet number
+        double lastSeen = 0.0;
+        uint64_t seq = 0;     // seq_ when the message last changed
+    };
     std::mutex mtx_;
     std::vector<EgcMessage> msgs_;
+    std::vector<State> state_;
     std::vector<EgcMessage> archive_;
     bool viewArchive_ = false;
     uint64_t count_ = 0;
+    uint64_t seq_ = 0;
     MessageStore* store_ = nullptr;
 };
 
