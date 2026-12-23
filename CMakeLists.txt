@@ -122,13 +122,30 @@ endif()
 
 # ---------------------------------------------------------------------------
 # JAERO DSP (MSK/OQPSK demodulators + AeroL framing), Qt-stripped, plus the
-# vendored libcorrect FEC. Built as a static lib with a plain C API.
+# vendored libcorrect FEC (or optional Rust libcorrect drop-in). Built as a
+# static lib with a plain C API.
 # ---------------------------------------------------------------------------
+option(USE_RUST_LIBCORRECT "Link jaero_dsp against Rust libcorrect (offlineartisan/libcorrect) instead of vendored C sources" OFF)
+set(LIBCORRECT_RUST_LIB "" CACHE FILEPATH "Path to Rust libcorrect library (libcorrect.a or libcorrect.so)")
+
 set(JDSP ${CMAKE_SOURCE_DIR}/third_party/jaero_dsp)
-file(GLOB LIBCORRECT_SOURCES
-    ${JDSP}/libcorrect/src/convolutional/*.c
-    ${JDSP}/libcorrect/src/reed-solomon/*.c
-    ${JDSP}/libcorrect/src/fec_shim.c)
+if(USE_RUST_LIBCORRECT)
+    if(NOT LIBCORRECT_RUST_LIB)
+        find_library(LIBCORRECT_RUST_LIB NAMES libcorrect.a correct
+            HINTS "${CMAKE_SOURCE_DIR}/../libcorrect-rust/lib"
+                  "${CMAKE_SOURCE_DIR}/../libcorrect/rust/target/release")
+    endif()
+    if(NOT LIBCORRECT_RUST_LIB OR NOT EXISTS "${LIBCORRECT_RUST_LIB}")
+        message(FATAL_ERROR "USE_RUST_LIBCORRECT=ON requires LIBCORRECT_RUST_LIB to point to libcorrect.a or libcorrect.so")
+    endif()
+    set(LIBCORRECT_SOURCES "")
+    message(STATUS "libcorrect: using Rust implementation (${LIBCORRECT_RUST_LIB})")
+else()
+    file(GLOB LIBCORRECT_SOURCES
+        ${JDSP}/libcorrect/src/convolutional/*.c
+        ${JDSP}/libcorrect/src/reed-solomon/*.c
+        ${JDSP}/libcorrect/src/fec_shim.c)
+endif()
 
 add_library(jaero_dsp STATIC
     ${JDSP}/DSP.cpp
@@ -150,6 +167,12 @@ target_include_directories(jaero_dsp PUBLIC
     ${JDSP}/libcorrect/include
 )
 target_compile_definitions(jaero_dsp PUBLIC _USE_MATH_DEFINES)
+if(USE_RUST_LIBCORRECT)
+    target_link_libraries(jaero_dsp PUBLIC "${LIBCORRECT_RUST_LIB}")
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(jaero_dsp PUBLIC dl)
+    endif()
+endif()
 
 # ---------------------------------------------------------------------------
 # mbelib (AMBE/IMBE voice codec, C) for Aero C-channel voice decoding.
